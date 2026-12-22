@@ -478,7 +478,8 @@ function GatewaySection() {
             { label: t.gateway, value: status.url ?? '', code: true },
             { label: t.access, value: accessLabel(status.agentAccess) },
             { label: t.mcpServer, value: status.mcpServerPath, code: true },
-            { label: t.discoveryFile, value: status.discoveryPath, code: true }
+            { label: t.discoveryFile, value: status.discoveryPath, code: true },
+            ...(status.launcherPath ? [{ label: t.mcpLauncher, value: status.launcherPath, code: true }] : [])
           ]}
         />
         <Text muted size="xs">

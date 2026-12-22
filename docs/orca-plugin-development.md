@@ -2,10 +2,10 @@
 
 [한국어](orca-plugin-development.ko.md)
 
-How a plugin for Orca (https://onorca.dev, GitHub `stablyai/orca`) is developed and published from
+How a plugin for Orca (https://orca.dev, GitHub `stablyai/orca`) is developed and published from
 this repository, as the official documentation describes it. Every statement below comes from the
 `stablyai/orca` repository at commit `554a16f3` (2026-11-05) and `stablyai/orca-plugins` at
-commit `1a464704` (2026-11-03).
+commit `1a464704` (2026-11-03), updated against `stablyai/orca` commit `1b2fe464` (2026-12-17).
 
 | Source (stablyai/orca) | Covers |
 | --- | --- |
@@ -29,7 +29,7 @@ commit `1a464704` (2026-11-03).
   Community publishing is automatic from a **GitHub tag plus the `orca-plugin` topic**; pull
   requests adding plugins to the official catalog are closed.
 - This repository follows the layout of `orca plugin create <dir> --template worker-panel`, plus
-  a hook, a gateway and bundled drivers.
+  an MCP server, a gateway and bundled drivers.
 
 ## 1. Execution profile and capabilities
 
@@ -56,11 +56,19 @@ requested capability is explained and used").
 Also available: `notifications:show`, `workspace:read`/`workspace:write`, `terminal:send`/
 `terminal:read`, `agent:read`/`agent:launch`, `appearance:write`.
 
-Reserved contribution points (empty arrays only): `connections`, `mcpServers`, `taskSources`,
-`skills`, `hooks` (agent lifecycle, distinct from the manifest `contributes.hooks` below),
-`agentHarnesses`, `sidebarCards`. Offering a database to agents as an MCP server through
-`mcpServers` becomes possible once its format ships; until then this plugin injects
-`--mcp-config` from the `agent.launch.before` hook (see [agent-access.md](agent-access.md)).
+Reserved contribution points (empty arrays only): `connections`, `taskSources`, `skills`,
+`hooks` (agent lifecycle, distinct from the manifest `contributes.hooks`), `agentHarnesses`,
+`sidebarCards`.
+
+`contributes.mcpServers` shipped in Orca 1.4.276 and is how this plugin gives agents its tools
+(see [agent-access.md](agent-access.md)). Each entry has a `name` and either a `url` (a remote
+Streamable HTTP server) or a `command` with `args` and `env` (a local stdio server). Orca lists
+them in Settings → MCP servers under **From plugins**, passes them to the agents it launches, and
+offers to restart open sessions with their conversation resumed when the list changes. Changing
+an entry asks the user to approve the update again. Two limits shaped this plugin: `headers` are
+refused and `env` must hold nothing secret (the manifest is public), and `command`/`args` cannot
+name the plugin's install folder, so the entry runs a fixed launcher under `$HOME` that the
+worker writes.
 
 ## 2. Manifest rules (`orca-plugin.json`)
 
@@ -71,14 +79,16 @@ Reserved contribution points (empty arrays only): `connections`, `mcpServers`, `
 - `id` is kebab-case. The `orca-` prefix and the owners `stablyai`, `official`, `anthropic`,
   `openai`, `github` and `orca*` are reserved.
 - `engines.orca` must be the newest "Since" of every field you use. This repository needs
-  `>=1.4.248` (`contributes.hooks` 1.4.248; `contributes.settings` 1.4.246; the `Callout`,
-  `Table`, `Tree`, `Textarea`, `Checkbox`, `KeyValue`, `Collapsible` components 1.4.247).
+  `>=1.4.276` (`contributes.mcpServers` 1.4.276; `contributes.statusBarItems` 1.4.248;
+  `contributes.settings` 1.4.246; the `Callout`, `Table`, `Tree`, `Textarea`, `Checkbox`,
+  `KeyValue`, `Collapsible` components 1.4.247).
 - `pluginApi: 1` only when a panel or worker calls the host API (refused on `data`/`declarative`).
 - `main` is a `.js`/`.mjs` or `.ts`/`.mts` module (transpiled by Orca, no build). **No `.tsx` worker.**
 - `license` is an SPDX expression; keep a matching `LICENSE` file (review item).
-- `contributes.hooks` entries name a hook (`agent.launch.before` here) and `onError`
-  (`pass` or `deny`). With a hook, Orca starts the worker when the plugin is enabled and keeps it
-  running, which is what keeps the agent gateway up.
+- `contributes.statusBarItems` (1.4.248): with `main`, Orca starts the worker when the plugin is
+  enabled and keeps it running, which is what keeps the agent gateway up. The worker changes the
+  item with `statusBar.update`; `alignment` (left/right) needs 1.4.300. `contributes.hooks` would
+  do the same, and this plugin used `agent.launch.before` before `mcpServers` existed.
 - Editor completion: put the published schema URL in `$schema` (ignored by Orca).
 - Images: `icon` PNG/WEBP square ≥128px ≤256 KB; `cover` ≥800×500 (1600×1000 recommended)
   ≤1024 KB; up to six `screenshots` ≥1280×800 ≤1536 KB; 8 MB in all. Real plugin UI only, no
@@ -96,6 +106,19 @@ Reserved contribution points (empty arrays only): `connections`, `mcpServers`, `
   `orca.secrets.get/set/delete`, `orca.grantedCapabilities`, `orca.log`.
 - Without hooks or status bar items a worker stops when idle and restarts on the next request or
   event, losing in-memory state: keep what must last in storage.
+- `deactivate` gets at most 2 seconds. If Orca's main process crashes or is force-quit, every
+  pending or new `orca` call rejects with `unavailable`, and an **unhandled rejection ends the
+  worker** before `deactivate` finishes: catch every background call (this plugin routes them
+  through one `background()` helper that logs the failure).
+- **The worker's environment is filtered.** It keeps `PATH`, `HOME`, the login name, locale and
+  temp-dir variables, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`, `SSH_AUTH_SOCK`,
+  `ORCA_USER_DATA_PATH` and TLS trust settings; tokens and shell-rc variables are withheld. For
+  this plugin that means no `AWS_ACCESS_KEY_ID`, `AWS_PROFILE` or `AWS_REGION`: AWS credentials
+  come from `~/.aws` files or the AWS CLI, and profile and region are set on the connection.
+- **The worker always runs on the desktop**, even when the agent runs on an SSH host, in WSL or on
+  a paired machine. Such an agent cannot run desktop paths or reach a loopback socket the worker
+  opens; a hook that adds them must check `workspace.list` (`hostId` `local` or null, path not
+  under `\\wsl…`) first.
 - An error a handler throws reaches the panel's `plugin.request` as a rejection with its `code`.
   Known codes (`invalid_params`, `conflict`, `unavailable`, `timeout`, `not_permitted`, ...) are
   kept; anything else becomes `action_failed`.
@@ -103,7 +126,7 @@ Reserved contribution points (empty arrays only): `connections`, `mcpServers`, `
   default, 120 s at most.
 - Hooks: `orca.hooks.on(hook, (event, next) => ...)`; return `next(changedEvent)` to go on,
   `{ deny: reason }` to stop, nothing to pass. A handler has 2 s. Decide before any awaited host
-  call (this plugin caches its settings for that reason).
+  call.
 - Relative imports resolve with or without extension (`./util` → `util.ts`; `./util.ts` also
   works). `node:` builtins and packages resolve as Node does. `orca/worker` is types only:
   `import type`.
@@ -162,7 +185,7 @@ Driver choices made here:
 ## 5. Development loop
 
 1. **Install the Orca desktop app**: `brew install --cask stablyai/orca/orca` (bare `orca` is an
-   unrelated Plotly cask) or https://onorca.dev/download. The `orca` CLI comes with it. Loading
+   unrelated Plotly cask) or https://orca.dev/download. The `orca` CLI comes with it. Loading
    panels and workers, screenshots and approvals need the desktop app; `orca serve` in a browser
    shows no components panels.
 2. **(New plugin)** `orca plugin create <dir> --template worker-panel`. Templates: `theme |
@@ -211,20 +234,26 @@ fields used, and the existence and size of every file the manifest names. A rema
 `publisher` is a warning. Exit codes: `orca plugin` 0 ok / 1 error / 2 invalid manifest / 3
 approval needed; `pnpm validate:plugin` 0 / 1 invalid / 2 no path.
 
+The validator also reads the literal `orca.host.call('name')` names in the worker, panel and
+editor code: a method this Orca lacks fails the check (a warning if the plugin calls
+`orca.host.has`), and one newer than `engines.orca` or not offered to that surface is a warning.
+The plugin directory runs this against the latest Orca release. This plugin calls
+`notifications.show` and `statusBar.update`, both older than its `engines.orca`.
+
 `npm run check:manifest` (ajv) in this repository checks only the published JSON Schema and file
 existence without Orca; it does not replace Orca's validator. CI
 (`.github/workflows/validate.yml`) runs both, plus `npm run test:node`.
 
 ## 7. Publishing
 
-### 7-1. Community directory (onorca.dev/plugins), the default route
+### 7-1. Community directory (orca.dev/plugins), the default route
 
 1. `orca plugin validate .` passes; the plugin is committed and pushed to the public GitHub
    repository of the owner (`maximinhan`).
 2. Bump `version` in `orca-plugin.json`, commit, then tag that commit: `git tag -a v0.2.0 -m
-   v0.6.0 && git push origin v0.6.0` (`vX.Y.Z`).
+   v0.7.0 && git push origin v0.7.0` (`vX.Y.Z`).
 3. Add the `orca-plugin` topic: `gh repo edit maximinhan/orca-db-connector --add-topic orca-plugin`.
-4. Check the listing at https://www.onorca.dev/plugins/maximinhan/orca-db-connector.
+4. Check the listing at https://orca.dev/plugins/maximinhan/orca-db-connector.
 
 Listing policy: free, publisher = owner, no impersonation, safe code (no obfuscation or tracking),
 no explicit content. Violations are delisted; malicious plugins go on the kill list
@@ -256,7 +285,7 @@ repository. Automatic updates (on by default) install a release 12 hours after i
   MCP server and worker wiring with `npm run test:node` in plain Node 22. The `orca/testing`
   tests (`src/panel.test.tsx`, `src/worker.test.ts`) follow the official template and examples
   but have not been executed.
-- onorca.dev was blocked by that session's network policy; the same content was read from
+- orca.dev was blocked by that session's network policy; the same content was read from
   `docs/reference/*.md` in the `stablyai/orca` repository.
 - The exact Node version of Orca's worker, and so `node:sqlite` availability, still needs a check
   on a real Orca install (`orca plugin logs` prints the error if it is missing).

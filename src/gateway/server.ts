@@ -1,5 +1,5 @@
 // A loopback-only HTTP server with a bearer token, generated fresh each time the worker starts.
-// Agents get the URL and token through the agent.launch.before hook (src/agent/launch-hook.ts).
+// The MCP server finds the URL and token in the discovery file the worker writes (src/agent/discovery.ts).
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'

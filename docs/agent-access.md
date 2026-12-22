@@ -4,32 +4,46 @@
 
 How the agents Orca launches (Claude Code, Codex, Gemini CLI and the rest) connect to, inspect
 and query the databases saved in DB Connector, how their writes are approved, and how every
-query is logged.
+query is logged. Needs Orca 1.4.276 or newer.
 
 ## How it works
 
 ```
-Orca ──starts──▶ plugin worker (src/worker.ts)
-                   ├─ gateway  http://127.0.0.1:<port>   bearer token, new on every worker start
-                   ├─ hook     agent.launch.before      adds env (+ --mcp-config for Claude Code)
-                   ├─ approval queue                    agent writes wait here for the panel
-                   └─ query log                         every query, with the rows of recent ones
-                                      │
-Orca ──launches──▶ agent CLI ◀────────┘ env: ORCA_DB_GATEWAY_URL, ORCA_DB_GATEWAY_TOKEN, ORCA_DB_MCP_SERVER, ORCA_DB_AGENT
-                     └─ runs mcp/orca-db-mcp.mjs (stdio MCP) ──HTTP──▶ gateway ──▶ src/db/service.ts ──▶ database
+Orca ──starts──▶ plugin worker (src/worker.ts), kept running by its status bar item
+                   ├─ gateway        http://127.0.0.1:<port>, bearer token new on every start
+                   ├─ discovery file ~/.orca-db-connector/gateway.json   (URL + token, 0600)
+                   ├─ launcher       ~/.orca-db-connector/bin/orca-db-mcp (this install's MCP server)
+                   ├─ approval queue agent writes wait here for the panel
+                   └─ query log      every query, with the rows of recent ones
+
+Orca ──gives every agent it launches──▶ MCP server "orca-db" (contributes.mcpServers)
+          sh -c 'exec "$HOME/.orca-db-connector/bin/orca-db-mcp"'
+            └─ mcp/orca-db-mcp.mjs ──reads discovery file──▶ gateway ──▶ src/db/service.ts ──▶ database
 ```
 
 1. When the plugin is enabled, Orca starts its worker and keeps it running (the manifest lists a
-   hook). The worker opens a loopback-only HTTP gateway and generates a random bearer token.
-2. Every time Orca launches an agent in a terminal, the `agent.launch.before` hook adds four
-   environment variables to that agent, and for Claude Code (`claude`, `claude-agent-teams`) also
-   appends `--mcp-config <file>` to the command. The file names the MCP server and the token.
-3. The MCP server (`mcp/orca-db-mcp.mjs`) is plain Node with no dependencies. It reads the
-   environment variables and turns tool calls into gateway requests, naming the agent in an
-   `x-orca-agent` header so the log says who asked.
+   status bar item). The worker opens a loopback-only HTTP gateway with a random bearer token,
+   writes the URL and token to the discovery file, and writes the launcher.
+2. The manifest declares one MCP server, `orca-db`, in `contributes.mcpServers`. Orca lists it in
+   Settings → MCP servers under **From plugins** and passes it to the agents it launches, on the
+   agents and workspaces you pick there. A manifest cannot name the plugin's install folder, so
+   the entry runs the fixed launcher path, which the worker points at this install's MCP server
+   and the Node that runs it (Orca's own binary).
+3. The MCP server (`mcp/orca-db-mcp.mjs`) is plain Node with no dependencies. It finds the
+   gateway through the discovery file at each call, follows a new port or token after a worker
+   restart, and names the agent from the MCP `initialize` handshake (`claude-code` → `claude`)
+   so the log says who asked.
 4. The gateway checks the token and the **Agent access** setting, then runs the request through
    the same `DbService` the panel uses: reads in a read-only session, writes through the approval
    policy below and inside a transaction.
+
+## Sessions that were already running
+
+An agent session that is already open does not load new MCP servers by itself. When Orca's MCP
+server list changes (this plugin installed, enabled or updated), Orca shows a toast offering to
+**Restart** those sessions: each one is stopped and started again in place with its
+conversation resumed. A session that is still working is offered once it is idle; one Orca
+cannot resume is left for you to restart.
 
 ## Tools agents get
 
@@ -53,7 +67,7 @@ Everything else is a **write**. What happens to an agent's write:
 
 | Agent access (setting) | Connection | Outcome |
 | --- | --- | --- |
-| `off` | any | Gateway answers `403`; the hook adds nothing to agents |
+| `off` | any | Gateway answers `403` to everything but `/health` |
 | `read-only` (default) | any | `403 not_permitted`, logged as `denied` |
 | `read-write` | **Always allow agent writes** on, not dangerous | Runs at once inside a transaction (`approval: auto`) |
 | `read-write` | **Always allow agent writes** off | Waits for **Approve** / **Refuse** in the panel |
@@ -99,56 +113,49 @@ error, and the rows: the worker keeps the rows of the last 50 queries (capped by
 query**), so recent results can be inspected without running them again. Entries persist in the
 plugin's storage across restarts; rows do not. **Clear log** forgets both.
 
-## Sessions the launch hook never saw
+## Claude Code and other agents started outside Orca
 
-The hook runs only when Orca launches an agent, so a Claude Code started before the plugin was
-enabled, started by hand in a terminal, or restored by Orca has no `ORCA_DB_*` variables. Two
-pieces cover those:
+The `orca-db` server reaches the agents Orca launches. For a Claude Code you start yourself in a
+terminal, and on Windows, where Orca cannot run the `sh` launcher, the panel's **Register in
+Claude Code** button runs
 
-- **Discovery file.** While the worker runs it keeps `~/.orca-db-connector/gateway.json` (mode
-  `0600`) with the gateway URL and token. The MCP server reads it when its environment has no
-  gateway, and re-reads it once after a `401`, so a worker restart that changed the token is
-  followed without any reconfiguration.
-- **User-scope registration.** **Register in Claude Code** in the panel runs
-  `claude mcp add --scope user --transport stdio orca-db --env ELECTRON_RUN_AS_NODE=1 -- <orca binary> <mcp server>`,
-  which puts the server in Claude Code's user settings: every Claude Code on the machine loads it,
-  however it was started. The same command is printed for running by hand when the `claude` CLI is
-  not on the worker's PATH.
+```sh
+claude mcp add --scope user --transport stdio orca-db --env ELECTRON_RUN_AS_NODE=1 -- <orca binary> <mcp server>
+```
 
-A Claude Code session that is already open does not load new MCP servers: run `/exit` and then
-`claude --continue` (or `--resume`) in the same terminal to keep the conversation with the tools
-added. There is no way to inject a tool into a running session.
+which puts the server in Claude Code's own user settings. The same command is printed for running
+by hand when the `claude` CLI is not on the worker's PATH. An open session picks it up after
+`/exit` and `claude --continue`.
 
-## Claude Code
-
-With **Add the MCP server to Claude Code** on (the default), every Claude Code launch from Orca
-also gets `--mcp-config` pointing at a file the worker wrote, so the tools are there even without
-the user-scope registration. Run `/mcp` inside Claude Code to see `orca-db` and its three tools.
-A waiting write counts against Claude Code's MCP tool timeout; raise `MCP_TOOL_TIMEOUT` if your
-approvals take longer than its default.
+A waiting write counts against an agent's MCP tool timeout; in Claude Code raise
+`MCP_TOOL_TIMEOUT` if your approvals take longer than its default.
 
 ## Other agents
 
-Register the MCP server once; it finds the gateway through the environment Orca gives launched
-agents or, failing that, the discovery file, so the registration holds no token.
+Agents started outside Orca can register the same server once. It finds the gateway through the
+discovery file, so the registration holds no token. Use the MCP server path the panel shows
+under **Agent access**.
 
 ```sh
 # Codex CLI
-codex mcp add orca-db -- node "$ORCA_DB_MCP_SERVER"
+codex mcp add orca-db -- node "<mcp server path>"
 
 # Gemini CLI
-gemini mcp add orca-db node "$ORCA_DB_MCP_SERVER"
+gemini mcp add orca-db node "<mcp server path>"
 
 # Any MCP client that takes a JSON definition
-{ "mcpServers": { "orca-db": { "command": "node", "args": ["<value of ORCA_DB_MCP_SERVER>"] } } }
+{ "mcpServers": { "orca-db": { "command": "node", "args": ["<mcp server path>"] } } }
 ```
 
-An agent without MCP can call the gateway directly:
+Anything without MCP can call the gateway directly, with the URL and token from the discovery
+file:
 
 ```sh
+ORCA_DB_GATEWAY_URL=$(jq -r .url ~/.orca-db-connector/gateway.json)
+ORCA_DB_GATEWAY_TOKEN=$(jq -r .token ~/.orca-db-connector/gateway.json)
 curl -sS -H "Authorization: Bearer $ORCA_DB_GATEWAY_TOKEN" "$ORCA_DB_GATEWAY_URL/connections"
 curl -sS -H "Authorization: Bearer $ORCA_DB_GATEWAY_TOKEN" "$ORCA_DB_GATEWAY_URL/connections/<id>/schema"
-curl -sS -H "Authorization: Bearer $ORCA_DB_GATEWAY_TOKEN" -H "x-orca-agent: $ORCA_DB_AGENT" -H 'content-type: application/json' \
+curl -sS -H "Authorization: Bearer $ORCA_DB_GATEWAY_TOKEN" -H "x-orca-agent: my-script" -H 'content-type: application/json' \
   -d '{"sql":"SELECT * FROM users LIMIT 10","maxRows":10}' "$ORCA_DB_GATEWAY_URL/connections/<id>/query"
 ```
 
@@ -167,9 +174,10 @@ error message).
 ## Security model
 
 - **Loopback only.** The gateway listens on `127.0.0.1` and never on a network interface.
-- **One token per worker start**, 256 random bits, compared in constant time. It reaches agents
-  only through the environment Orca gives them and the Claude Code config file, written with mode
-  `0600` under the system temp directory and removed when the worker stops.
+- **One token per worker start**, 256 random bits, compared in constant time. It is kept only in
+  the discovery file, mode `0600` in a `0700` folder, and removed when the worker stops. Any
+  program running as you can read it, as it can read your other files: the token keeps out other
+  users of the machine and web pages, not your own processes.
 - **Read-only by default**, enforced twice: `classifySql` refuses anything but reads, then the
   session itself is read-only at the server (`readOnly` for SQLite,
   `default_transaction_read_only` for PostgreSQL, `TRANSACTION READ ONLY` for MySQL).
@@ -187,11 +195,11 @@ error message).
 
 ## Limits and notes
 
-- The hook runs only for launches Orca makes (new tab, workspace create, orchestration, CLI).
-  Restores and resumes of saved sessions are not hooked, so an agent restored after an Orca
-  restart has stale values: start a new agent.
-- A worker restart (a save while developing, **Restart** on the plugin row) changes the token and
-  drops waiting approvals and logged rows; agents started before it get `401` until relaunched.
-- `agent.launch.before` is a Claude Code `--mcp-config` injection only; Orca's reserved
-  `contributes.mcpServers` point will replace it when its format ships.
+- The worker always runs on the desktop. An agent in an SSH workspace, a WSL distro or on a paired
+  machine cannot reach its loopback gateway or run the launcher, so `orca-db` works for agents on
+  this machine; leave it off for remote workspaces in Settings → MCP servers.
+- A worker restart (a save while developing, **Restart** on the plugin row) changes the port and
+  token and drops waiting approvals and logged rows. The MCP server re-reads the discovery file,
+  so agents keep working without a restart.
+- The `sh` launcher needs macOS or Linux. On Windows, register the server by hand as above.
 - Browser clients (`orca serve`) have no plugin workers; the gateway exists only in the desktop app.

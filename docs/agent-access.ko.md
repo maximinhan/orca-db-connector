@@ -4,30 +4,41 @@
 
 Orca 가 실행하는 에이전트(Claude Code, Codex, Gemini CLI 등)가 DB Connector 에 저장된
 데이터베이스에 연결하고, 스키마를 보고, 쿼리를 실행하는 방법과, 에이전트의 쓰기가 승인되는 방식,
-모든 쿼리가 기록되는 방식입니다.
+모든 쿼리가 기록되는 방식입니다. Orca 1.4.276 이상이 필요합니다.
 
 ## 동작 방식
 
 ```
-Orca ──시작──▶ 플러그인 워커 (src/worker.ts)
-                 ├─ 게이트웨이  http://127.0.0.1:<port>   bearer 토큰, 워커 시작마다 새로 생성
-                 ├─ 훅         agent.launch.before      env 추가 (+ Claude Code 는 --mcp-config)
-                 ├─ 승인 큐                              에이전트 쓰기가 패널의 결정을 기다리는 곳
-                 └─ 쿼리 로그                            모든 쿼리와, 최근 쿼리의 결과 행
-                                      │
-Orca ──실행──▶ 에이전트 CLI ◀──────────┘ env: ORCA_DB_GATEWAY_URL, ORCA_DB_GATEWAY_TOKEN, ORCA_DB_MCP_SERVER, ORCA_DB_AGENT
-                 └─ mcp/orca-db-mcp.mjs (stdio MCP) 실행 ──HTTP──▶ 게이트웨이 ──▶ src/db/service.ts ──▶ DB
+Orca ──시작──▶ 플러그인 워커 (src/worker.ts), 상태바 항목 덕분에 계속 실행
+                 ├─ 게이트웨이       http://127.0.0.1:<port>, bearer 토큰은 시작마다 새로 생성
+                 ├─ 디스커버리 파일  ~/.orca-db-connector/gateway.json   (URL + 토큰, 0600)
+                 ├─ 실행기           ~/.orca-db-connector/bin/orca-db-mcp (이 설치본의 MCP 서버)
+                 ├─ 승인 큐          에이전트 쓰기가 패널의 결정을 기다리는 곳
+                 └─ 쿼리 로그        모든 쿼리와, 최근 쿼리의 결과 행
+
+Orca ──실행하는 모든 에이전트에──▶ MCP 서버 "orca-db" (contributes.mcpServers)
+          sh -c 'exec "$HOME/.orca-db-connector/bin/orca-db-mcp"'
+            └─ mcp/orca-db-mcp.mjs ──디스커버리 파일 읽기──▶ 게이트웨이 ──▶ src/db/service.ts ──▶ DB
 ```
 
-1. 플러그인을 켜면 Orca 가 워커를 시작하고 계속 실행합니다(매니페스트에 훅이 있으므로). 워커는
-   루프백 전용 HTTP 게이트웨이를 열고 무작위 bearer 토큰을 만듭니다.
-2. Orca 가 터미널에서 에이전트를 실행할 때마다 `agent.launch.before` 훅이 그 에이전트에 환경 변수
-   4개를 추가하고, Claude Code(`claude`, `claude-agent-teams`)에는 명령에 `--mcp-config <파일>` 을
-   덧붙입니다. 이 파일에 MCP 서버와 토큰이 들어 있습니다.
-3. MCP 서버(`mcp/orca-db-mcp.mjs`)는 의존성 없는 순수 Node 입니다. 환경 변수를 읽어 도구 호출을
-   게이트웨이 요청으로 바꾸고, `x-orca-agent` 헤더로 에이전트 이름을 보내 로그에 누가 요청했는지 남깁니다.
+1. 플러그인을 켜면 Orca 가 워커를 시작하고 계속 실행합니다(매니페스트에 상태바 항목이 있으므로). 워커는
+   무작위 bearer 토큰으로 루프백 전용 HTTP 게이트웨이를 열고, URL 과 토큰을 디스커버리 파일에 쓰고, 실행기를 씁니다.
+2. 매니페스트는 `contributes.mcpServers` 에 MCP 서버 `orca-db` 하나를 선언합니다. Orca 는 이를 Settings →
+   MCP servers 의 **From plugins** 에 넣고, 거기서 고른 에이전트와 워크스페이스에 맞춰 실행하는 에이전트에
+   전달합니다. 매니페스트는 플러그인 설치 폴더를 가리킬 수 없으므로 고정된 실행기 경로를 실행하고, 워커가 그
+   경로를 이 설치본의 MCP 서버와 그것을 돌릴 Node(Orca 자체 바이너리)로 연결합니다.
+3. MCP 서버(`mcp/orca-db-mcp.mjs`)는 의존성 없는 순수 Node 입니다. 호출할 때마다 디스커버리 파일로
+   게이트웨이를 찾고, 워커 재시작으로 포트나 토큰이 바뀌어도 따라가며, MCP `initialize` 의 클라이언트 이름으로
+   에이전트를 식별해(`claude-code` → `claude`) 로그에 누가 요청했는지 남깁니다.
 4. 게이트웨이는 토큰과 **Agent access** 설정을 확인한 뒤 패널과 같은 `DbService` 로 요청을 처리합니다.
    읽기는 읽기 전용 세션에서, 쓰기는 아래 승인 정책을 거쳐 트랜잭션 안에서 실행됩니다.
+
+## 이미 실행 중이던 세션
+
+이미 열려 있는 에이전트 세션은 새 MCP 서버를 스스로 로드하지 않습니다. Orca 의 MCP 서버 목록이 바뀌면(이
+플러그인 설치, 활성화, 업데이트) Orca 가 그 세션들을 **재시작**하라는 토스트를 띄웁니다. 각 세션은 그 자리에서
+멈췄다가 대화를 이어서 다시 시작됩니다. 아직 작업 중인 세션은 유휴 상태가 되면 제안되고, Orca 가 이어서 시작할 수
+없는 세션은 직접 다시 시작해야 합니다.
 
 ## 에이전트가 받는 도구
 
@@ -50,7 +61,7 @@ MCP 서버의 `instructions` 가 이 순서로 호출하고, 쓰기 전에 무�
 
 | Agent access (설정) | 연결 | 결과 |
 | --- | --- | --- |
-| `off` | 모두 | 게이트웨이가 `403`; 훅은 에이전트에 아무것도 추가하지 않음 |
+| `off` | 모두 | 게이트웨이가 `/health` 외 모든 요청에 `403` |
 | `read-only` (기본) | 모두 | `403 not_permitted`, 로그에 `denied` |
 | `read-write` | **Always allow agent writes** 켜짐, 위험 환경 아님 | 트랜잭션 안에서 즉시 실행 (`approval: auto`) |
 | `read-write` | **Always allow agent writes** 꺼짐 | 패널에서 **Approve** / **Refuse** 를 기다림 |
@@ -90,52 +101,45 @@ MCP 서버의 `instructions` 가 이 순서로 호출하고, 쓰기 전에 무�
 최근 결과를 확인할 수 있습니다. 항목은 플러그인 storage 에 남아 재시작 후에도 유지되고, 행은 유지되지
 않습니다. **Clear log** 는 둘 다 지웁니다.
 
-## 훅이 보지 못한 세션
+## Orca 밖에서 실행한 Claude Code 와 다른 에이전트
 
-훅은 Orca 가 에이전트를 실행할 때만 돌므로, 플러그인을 켜기 전에 시작했거나 터미널에서 직접 띄웠거나 Orca 가
-복원한 Claude Code 에는 `ORCA_DB_*` 변수가 없습니다. 이를 두 가지로 보완합니다.
+`orca-db` 서버는 Orca 가 실행하는 에이전트에 전달됩니다. 터미널에서 직접 실행한 Claude Code, 그리고 Orca 가
+`sh` 실행기를 돌릴 수 없는 Windows 에서는 패널의 **Claude Code에 등록** 버튼이
 
-- **디스커버리 파일.** 워커가 실행 중인 동안 `~/.orca-db-connector/gateway.json`(모드 `0600`)에 게이트웨이
-  URL 과 토큰을 유지합니다. MCP 서버는 환경에 게이트웨이가 없으면 이 파일을 읽고, `401` 을 받으면 한 번 다시
-  읽으므로 워커 재시작으로 토큰이 바뀌어도 설정을 바꿀 필요가 없습니다.
-- **사용자 범위 등록.** 패널의 **Claude Code에 등록** 버튼이
-  `claude mcp add --scope user --transport stdio orca-db --env ELECTRON_RUN_AS_NODE=1 -- <orca 바이너리> <mcp 서버>` 를 실행해
-  서버를 Claude Code 사용자 설정에 넣습니다. 이 컴퓨터의 모든 Claude Code 가 어떻게 시작했든 이 서버를 로드합니다.
-  워커의 PATH 에서 `claude` CLI 를 찾지 못하면 같은 명령을 직접 실행하라고 보여 줍니다.
+```sh
+claude mcp add --scope user --transport stdio orca-db --env ELECTRON_RUN_AS_NODE=1 -- <orca 바이너리> <mcp 서버>
+```
 
-이미 열려 있는 Claude Code 세션은 새 MCP 서버를 로드하지 않습니다. 같은 터미널에서 `/exit` 후
-`claude --continue`(또는 `--resume`)를 실행하면 대화를 이어가면서 도구가 추가됩니다. 실행 중인 세션에
-도구를 끼워 넣는 방법은 없습니다.
+를 실행해 서버를 Claude Code 사용자 설정에 넣습니다. 워커의 PATH 에서 `claude` CLI 를 찾지 못하면 같은 명령을
+직접 실행하라고 보여 줍니다. 열려 있는 세션은 `/exit` 후 `claude --continue` 로 반영됩니다.
 
-## Claude Code
-
-**Add the MCP server to Claude Code** 가 켜져 있으면(기본) Orca 에서 실행되는 모든 Claude Code 에 워커가 쓴
-파일을 가리키는 `--mcp-config` 도 붙으므로, 사용자 범위 등록 없이도 도구가 있습니다. Claude Code 안에서
-`/mcp` 를 실행하면 `orca-db` 와 도구 3개가 보입니다. 대기 중인 쓰기는 Claude Code 의 MCP 도구 타임아웃에
-걸리므로, 승인이 오래 걸린다면 `MCP_TOOL_TIMEOUT` 을 올리세요.
+대기 중인 쓰기는 에이전트의 MCP 도구 타임아웃에 걸리므로, 승인이 오래 걸린다면 Claude Code 에서
+`MCP_TOOL_TIMEOUT` 을 올리세요.
 
 ## 다른 에이전트
 
-MCP 서버를 한 번 등록하세요. 서버는 Orca 가 실행한 에이전트의 환경 변수로, 없으면 디스커버리 파일로
-게이트웨이를 찾으므로 등록에 토큰이 들어가지 않습니다.
+Orca 밖에서 실행한 에이전트는 같은 서버를 한 번 등록하면 됩니다. 서버는 디스커버리 파일로 게이트웨이를
+찾으므로 등록에 토큰이 들어가지 않습니다. MCP 서버 경로는 패널의 **에이전트 접근** 섹션에 표시됩니다.
 
 ```sh
 # Codex CLI
-codex mcp add orca-db -- node "$ORCA_DB_MCP_SERVER"
+codex mcp add orca-db -- node "<mcp 서버 경로>"
 
 # Gemini CLI
-gemini mcp add orca-db node "$ORCA_DB_MCP_SERVER"
+gemini mcp add orca-db node "<mcp 서버 경로>"
 
 # JSON 정의를 받는 모든 MCP 클라이언트
-{ "mcpServers": { "orca-db": { "command": "node", "args": ["<ORCA_DB_MCP_SERVER 값>"] } } }
+{ "mcpServers": { "orca-db": { "command": "node", "args": ["<mcp 서버 경로>"] } } }
 ```
 
-MCP 가 없는 에이전트는 게이트웨이를 직접 호출할 수 있습니다:
+MCP 가 없는 프로그램은 디스커버리 파일의 URL 과 토큰으로 게이트웨이를 직접 호출할 수 있습니다:
 
 ```sh
+ORCA_DB_GATEWAY_URL=$(jq -r .url ~/.orca-db-connector/gateway.json)
+ORCA_DB_GATEWAY_TOKEN=$(jq -r .token ~/.orca-db-connector/gateway.json)
 curl -sS -H "Authorization: Bearer $ORCA_DB_GATEWAY_TOKEN" "$ORCA_DB_GATEWAY_URL/connections"
 curl -sS -H "Authorization: Bearer $ORCA_DB_GATEWAY_TOKEN" "$ORCA_DB_GATEWAY_URL/connections/<id>/schema"
-curl -sS -H "Authorization: Bearer $ORCA_DB_GATEWAY_TOKEN" -H "x-orca-agent: $ORCA_DB_AGENT" -H 'content-type: application/json' \
+curl -sS -H "Authorization: Bearer $ORCA_DB_GATEWAY_TOKEN" -H "x-orca-agent: my-script" -H 'content-type: application/json' \
   -d '{"sql":"SELECT * FROM users LIMIT 10","maxRows":10}' "$ORCA_DB_GATEWAY_URL/connections/<id>/query"
 ```
 
@@ -153,8 +157,9 @@ curl -sS -H "Authorization: Bearer $ORCA_DB_GATEWAY_TOKEN" -H "x-orca-agent: $OR
 ## 보안 모델
 
 - **루프백 전용.** 게이트웨이는 `127.0.0.1` 에만 바인딩하고 네트워크 인터페이스에는 열지 않습니다.
-- **워커 시작마다 토큰 1개**, 무작위 256비트, 상수 시간 비교. 토큰은 Orca 가 에이전트에 주는 환경과
-  Claude Code 설정 파일(시스템 임시 디렉터리에 `0600` 모드로 기록, 워커 종료 시 삭제)로만 전달됩니다.
+- **워커 시작마다 토큰 1개**, 무작위 256비트, 상수 시간 비교. 토큰은 디스커버리 파일(`0700` 폴더 안의 `0600`
+  파일)에만 있고 워커 종료 시 지워집니다. 사용자 권한으로 도는 프로그램은 다른 파일처럼 이 파일도 읽을 수
+  있습니다. 토큰은 이 컴퓨터의 다른 사용자와 웹 페이지를 막는 것이지 자신의 프로세스를 막는 것은 아닙니다.
 - **기본 읽기 전용**, 이중 강제: `classifySql` 이 읽기 외를 거부한 뒤, 세션 자체를 서버에서 읽기
   전용으로 엽니다(SQLite `readOnly`, PostgreSQL `default_transaction_read_only`, MySQL `TRANSACTION READ ONLY`).
 - **쓰기는 두 조건이 모두 필요**: 전역 `read-write` 설정과, 연결의 **Always allow agent writes** 또는
@@ -170,10 +175,10 @@ curl -sS -H "Authorization: Bearer $ORCA_DB_GATEWAY_TOKEN" -H "x-orca-agent: $OR
 
 ## 제한과 참고
 
-- 훅은 Orca 가 만드는 실행(새 탭, 워크스페이스 생성, 오케스트레이션, CLI)에만 걸립니다. 저장된 세션의
-  복원/재개는 훅 대상이 아니므로 Orca 재시작 후 복원된 에이전트는 값이 오래되었습니다. 새 에이전트를 시작하세요.
-- 워커 재시작(개발 중 저장, 플러그인 행의 **Restart**)은 토큰을 바꾸고 대기 중인 승인과 보관 중인 결과
-  행을 버립니다. 그 전에 시작된 에이전트는 재실행 전까지 `401` 을 받습니다.
-- `agent.launch.before` 는 Claude Code 에 `--mcp-config` 를 주입하는 용도로만 씁니다. Orca 의 예약
-  기여점 `contributes.mcpServers` 포맷이 나오면 그것으로 대체합니다.
+- 워커는 항상 데스크톱에서 돕니다. SSH 워크스페이스, WSL 배포판, 페어링된 컴퓨터의 에이전트는 루프백
+  게이트웨이에 닿지 못하고 실행기도 돌릴 수 없으므로, `orca-db` 는 이 컴퓨터의 에이전트용입니다. 원격
+  워크스페이스에서는 Settings → MCP servers 에서 꺼 두세요.
+- 워커 재시작(개발 중 저장, 플러그인 행의 **Restart**)은 포트와 토큰을 바꾸고 대기 중인 승인과 보관 중인 결과
+  행을 버립니다. MCP 서버가 디스커버리 파일을 다시 읽으므로 에이전트는 재시작 없이 계속 동작합니다.
+- `sh` 실행기는 macOS 와 Linux 에서만 동작합니다. Windows 에서는 위처럼 직접 등록하세요.
 - 브라우저 클라이언트(`orca serve`)에는 플러그인 워커가 없으므로 게이트웨이는 데스크톱 앱에서만 존재합니다.

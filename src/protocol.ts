@@ -90,6 +90,8 @@ export type GatewayStatus = {
   mcpServerPath: string
   /** File the MCP server reads the gateway address and token from when its environment has none. */
   discoveryPath: string
+  /** The launcher Orca runs for `contributes.mcpServers`; null where none is written (Windows). */
+  launcherPath: string | null
   error: string | null
 }
 

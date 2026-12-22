@@ -2,10 +2,11 @@
 
 [한국어](README.ko.md)
 
-A plugin for [Orca](https://onorca.dev), Stably's IDE for running AI coding agents in parallel.
+A plugin for [Orca](https://orca.dev), Stably's IDE for running AI coding agents in parallel.
 It adds a right-sidebar panel where you save PostgreSQL, MySQL/MariaDB and SQLite connections,
 browse their schemas and run queries, and it gives every agent Orca launches the same access
-through a local gateway and an MCP server. Passwords live only in Orca's encrypted secrets store.
+through an MCP server Orca hands to them. Passwords live only in Orca's encrypted secrets store.
+Needs Orca 1.4.276 or newer.
 
 The install key is `maximinhan.db-connector` (Orca names the publisher after the repository owner).
 
@@ -18,33 +19,34 @@ The install key is `maximinhan.db-connector` (Orca names the publisher after the
   (with a desktop notification) unless the connection says **Always allow agent writes**; a
   dangerous connection always asks. Every query from the panel or an agent lands in the
   **Activity** log with its SQL, outcome and rows.
-- **Agents**: the worker runs a loopback HTTP gateway with a fresh bearer token each start. The
-  `agent.launch.before` hook puts `ORCA_DB_GATEWAY_URL`, `ORCA_DB_GATEWAY_TOKEN` and
-  `ORCA_DB_MCP_SERVER` into the environment of every agent Orca starts, and passes
-  `--mcp-config` to Claude Code so its `orca-db` tools (`list_connections`, `describe_schema`,
-  `run_query`) work with no setup. Agent access is **read-only by default** and enforced by the
-  database session itself, not only by the plugin. See [docs/agent-access.md](docs/agent-access.md).
+- **Agents**: the manifest declares the `orca-db` MCP server (`contributes.mcpServers`), so Orca
+  lists it in Settings → MCP servers and gives its tools (`list_connections`, `describe_schema`,
+  `run_query`) to every agent it launches. Sessions already open are offered a restart with the
+  conversation resumed. The server reaches the worker's loopback gateway through a discovery file.
+  Agent access is **read-only by default** and enforced by the database session itself, not only
+  by the plugin. See [docs/agent-access.md](docs/agent-access.md).
+- **Status bar**: shows how many agent writes wait for approval, in red when one is on a
+  dangerous connection.
 - **Drivers**: SQLite through Node's built-in `node:sqlite`; PostgreSQL (`pg`) and MySQL
   (`mysql2`) bundled into `vendor/` by `build/build.mjs`, because an installed plugin cannot carry
   `node_modules`.
-- **Any Claude Code, not only Orca-launched ones**: **Register in Claude Code** adds the MCP
-  server to Claude Code's user settings (`claude mcp add --scope user`), and the server finds the
-  gateway through a discovery file (`~/.orca-db-connector/gateway.json`, written while the worker
-  runs), so no token is stored and worker restarts are followed. A session that is already open
-  picks it up after `/exit` and `claude --continue`.
+- **Claude Code outside Orca, and Windows**: **Register in Claude Code** adds the same server to
+  Claude Code's user settings (`claude mcp add --scope user`). Orca's own delivery uses a `sh`
+  launcher, so on Windows this is the way in.
 - **Language**: the panel and notifications follow Orca's UI language, Korean or English.
 - **Credentials**: a password kept in Orca's encrypted secrets, or an **AWS Secrets Manager**
   secret in the RDS format, which then supplies host, port, username, dbname and password (the
-  form hides those fields). AWS credentials come from the environment, `~/.aws/credentials` or
+  form hides those fields). AWS credentials come from `~/.aws/credentials`, `~/.aws/config` or
   `credential_process` (signed with SigV4, no SDK bundled), else from the installed AWS CLI (SSO,
-  roles). Secrets are cached in the worker for 5 minutes and never shown or logged.
+  roles). Orca does not pass `AWS_*` environment variables to plugin workers, so set the profile
+  and region on the connection. Secrets are cached in the worker for 5 minutes and never shown or logged.
 
 ## Layout
 
 | Path | Role |
 | --- | --- |
-| `orca-plugin.json` | Manifest (format 2): `trusted-worker`, one panel, one hook, five settings, four capabilities |
-| `src/worker.ts` | Worker entry (`main`): panel requests, the gateway, the launch hook |
+| `orca-plugin.json` | Manifest (format 2): `trusted-worker`, one panel, one status bar item, one MCP server, four settings, four capabilities |
+| `src/worker.ts` | Worker entry (`main`): panel requests, the gateway, the MCP launcher, the status bar |
 | `src/panel.tsx` | The sidebar panel (components UI, no build step) |
 | `src/protocol.ts` | Panel ↔ worker contract, type-checked on both sides |
 | `src/connections.ts` | Connection registry: list in `storage:own`, passwords in `secrets:own` |
@@ -55,8 +57,7 @@ The install key is `maximinhan.db-connector` (Orca names the publisher after the
 | `src/sql/classify.ts` | Read/write classification of SQL before a read-only session is opened |
 | `src/drivers/` | `sqlite.ts`, `postgres.ts`, `mysql.ts` and the lazy registry |
 | `src/gateway/` | The loopback HTTP API agents call |
-| `src/agent/launch-hook.ts` | What `agent.launch.before` adds to an agent's command and environment |
-| `src/agent/discovery.ts`, `src/agent/claude-setup.ts` | The gateway discovery file and the Claude Code user-scope registration |
+| `src/agent/discovery.ts`, `src/agent/claude-setup.ts` | The discovery file and MCP launcher, and the Claude Code user-scope registration |
 | `src/i18n.ts` | Panel copy in English and Korean, chosen by Orca's UI language |
 | `mcp/orca-db-mcp.mjs` | The stdio MCP server agents run (plain Node, no dependencies) |
 | `build/` → `vendor/` | Driver bundles and their licences (`THIRD_PARTY_NOTICES.txt`) |
@@ -67,7 +68,6 @@ The install key is `maximinhan.db-connector` (Orca names the publisher after the
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | Agent access | read-only | `off`, `read-only` or `read-write` for the gateway and MCP tools; with `read-write`, a write still waits for approval unless the connection allows it |
-| Add the MCP server to Claude Code | on | Append `--mcp-config` to Claude Code launches |
 | Approval timeout (ms) | 300000 | How long an agent write waits for your decision |
 | Query timeout (ms) | 30000 | Server-side statement timeout (PostgreSQL, MySQL) |
 | Max rows per query | 500 | Rows past this are dropped and the result marked truncated |
@@ -80,7 +80,7 @@ environment** (writes always ask, queries are highlighted).
 ## Develop
 
 You need the Orca desktop app (`brew install --cask stablyai/orca/orca` or
-https://onorca.dev/download) and Node 22.18 or newer for the plain-Node tests.
+https://orca.dev/download) and Node 22.18 or newer for the plain-Node tests.
 
 ```sh
 orca plugin validate .      # the manifest and entries, with Orca's own rules
@@ -91,22 +91,22 @@ orca plugin test .          # every *.test.ts(x) in Node with orca/testing
 orca plugin check .         # render src/panel.check.ts scenarios and report errors
 orca plugin shot <key>      # PNG of the panel in .orca/shots/
 
-npm run test:node           # the tests that need no Orca: drivers, gateway, hook, MCP server, worker wiring
+npm run test:node           # the tests that need no Orca: drivers, gateway, MCP server and launcher, worker wiring
 npm run check:manifest      # manifest against the published JSON Schema, without Orca
 npm run build:vendor        # rebuild vendor/ after changing build/package.json
 ```
 
 The first load asks you to approve what the plugin gets (`trusted-worker`, storage, secrets,
-settings, the launch hook). Outside a terminal, Orca prints the `--approve <fingerprint>` command
+settings, notifications, the `orca-db` MCP server). Outside a terminal, Orca prints the `--approve <fingerprint>` command
 to re-run.
 
 ## Publish (community directory)
 
 1. `orca plugin validate .` passes; commit and push.
 2. Bump `version` in `orca-plugin.json`, commit, tag and push the tag:
-   `git tag -a v0.6.0 -m v0.6.0 && git push origin v0.6.0`
+   `git tag -a v0.7.0 -m v0.7.0 && git push origin v0.7.0`
 3. Add the topic: `gh repo edit maximinhan/orca-db-connector --add-topic orca-plugin`
-4. Check https://www.onorca.dev/plugins/maximinhan/orca-db-connector
+4. Check https://orca.dev/plugins/maximinhan/orca-db-connector
 
 ## License
 

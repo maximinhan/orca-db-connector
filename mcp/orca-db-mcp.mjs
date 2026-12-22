@@ -9,7 +9,7 @@ import path from 'node:path'
 import { createInterface } from 'node:readline'
 import { pathToFileURL } from 'node:url'
 
-export const SERVER_INFO = { name: 'orca-db-connector', version: '0.6.3' }
+export const SERVER_INFO = { name: 'orca-db-connector', version: '0.7.0' }
 const PROTOCOL_VERSION = '2025-06-18'
 
 export const TOOLS = [
@@ -48,7 +48,7 @@ export const TOOLS = [
 
 /** Where the plugin's worker writes the gateway address and token for sessions without the env. */
 export function defaultDiscoveryFile(env = process.env) {
-  return env.ORCA_DB_DISCOVERY_FILE || path.join(homedir(), '.orca-db-connector', 'gateway.json')
+  return env.ORCA_DB_DISCOVERY_FILE || path.join(env.ORCA_DB_STATE_DIR || path.join(homedir(), '.orca-db-connector'), 'gateway.json')
 }
 
 function readDiscovery(file) {
@@ -61,22 +61,25 @@ function readDiscovery(file) {
 }
 
 /**
- * Resolves the gateway from ORCA_DB_GATEWAY_URL/TOKEN, else from the discovery file; after a 401
- * (the worker restarted and changed its token) it re-reads the file once and retries.
+ * Resolves the gateway from ORCA_DB_GATEWAY_URL/TOKEN, else from the discovery file, at each call:
+ * the server starts with the agent even while the plugin's worker is down, and a call then says
+ * so. After a 401 or a refused connection (the worker restarted) it re-reads the file and retries once.
  */
-export function createGatewayClient(env = process.env, fetchImpl = fetch, { discoveryFile = defaultDiscoveryFile(env) } = {}) {
-  const agent = env.ORCA_DB_AGENT
-  let gateway =
-    env.ORCA_DB_GATEWAY_URL && env.ORCA_DB_GATEWAY_TOKEN
-      ? { url: env.ORCA_DB_GATEWAY_URL, token: env.ORCA_DB_GATEWAY_TOKEN }
-      : readDiscovery(discoveryFile)
-  if (gateway === null) {
-    throw new Error(
-      `No gateway: ORCA_DB_GATEWAY_URL and ORCA_DB_GATEWAY_TOKEN are not set and ${discoveryFile} is missing. Enable the DB Connector plugin in Orca (it writes that file while its worker runs).`
+export function createGatewayClient(
+  env = process.env,
+  fetchImpl = fetch,
+  { discoveryFile = defaultDiscoveryFile(env), agentName = () => env.ORCA_DB_AGENT } = {}
+) {
+  const fromEnv =
+    env.ORCA_DB_GATEWAY_URL && env.ORCA_DB_GATEWAY_TOKEN ? { url: env.ORCA_DB_GATEWAY_URL, token: env.ORCA_DB_GATEWAY_TOKEN } : null
+  let gateway = fromEnv ?? readDiscovery(discoveryFile)
+  const noGateway = () =>
+    new Error(
+      `the DB Connector gateway is not running: ${discoveryFile} is missing. Enable the DB Connector plugin in Orca (its worker writes that file while it runs), then try again.`
     )
-  }
-  const send = async (method, route, body) =>
-    fetchImpl(`${gateway.url.replace(/\/$/, '')}${route}`, {
+  const send = async (method, route, body) => {
+    const agent = agentName()
+    return fetchImpl(`${gateway.url.replace(/\/$/, '')}${route}`, {
       method,
       headers: {
         authorization: `Bearer ${gateway.token}`,
@@ -85,8 +88,24 @@ export function createGatewayClient(env = process.env, fetchImpl = fetch, { disc
       },
       body: body === undefined ? undefined : JSON.stringify(body)
     })
+  }
   return async function call(method, route, body) {
-    let response = await send(method, route, body)
+    gateway ??= readDiscovery(discoveryFile)
+    if (gateway === null) {
+      throw noGateway()
+    }
+    let response
+    try {
+      response = await send(method, route, body)
+    } catch (error) {
+      // A worker restart moves the gateway to a new port.
+      const fresh = readDiscovery(discoveryFile)
+      if (fresh === null || fresh.url === gateway.url) {
+        throw fresh === null ? noGateway() : error
+      }
+      gateway = fresh
+      response = await send(method, route, body)
+    }
     if (response.status === 401) {
       const fresh = readDiscovery(discoveryFile)
       if (fresh !== null && (fresh.url !== gateway.url || fresh.token !== gateway.token)) {
@@ -136,8 +155,20 @@ function requireString(args, key) {
   }
 }
 
-/** Answers one JSON-RPC request; null for a notification (no answer). */
-export async function handleMessage(message, call) {
+/** Orca's agent ids for the MCP clients that name themselves in `initialize`. */
+const CLIENT_AGENT_IDS = { 'claude-code': 'claude', 'codex-mcp-client': 'codex', codex: 'codex', 'gemini-cli-mcp-client': 'gemini', 'gemini-cli': 'gemini' }
+
+/** The agent name for the log: the client's own name from `initialize`, short and printable. */
+export function agentFromClientInfo(clientInfo) {
+  const name = typeof clientInfo?.name === 'string' ? clientInfo.name.trim().toLowerCase() : ''
+  if (name === '') {
+    return null
+  }
+  return CLIENT_AGENT_IDS[name] ?? name.replace(/[^a-z0-9._-]/g, '-').slice(0, 64)
+}
+
+/** Answers one JSON-RPC request; null for a notification (no answer). `session.agent` is set on initialize. */
+export async function handleMessage(message, call, session = {}) {
   if (!message || typeof message !== 'object' || message.jsonrpc !== '2.0') {
     return { jsonrpc: '2.0', id: message?.id ?? null, error: { code: -32600, message: 'invalid request' } }
   }
@@ -151,6 +182,7 @@ export async function handleMessage(message, call) {
   try {
     switch (method) {
       case 'initialize':
+        session.agent = agentFromClientInfo(params?.clientInfo) ?? session.agent ?? null
         return {
           jsonrpc: '2.0',
           id,
@@ -184,7 +216,8 @@ export async function handleMessage(message, call) {
 }
 
 export function serve(input = process.stdin, output = process.stdout, env = process.env) {
-  const call = createGatewayClient(env)
+  const session = { agent: env.ORCA_DB_AGENT || null }
+  const call = createGatewayClient(env, fetch, { agentName: () => session.agent })
   const lines = createInterface({ input, crlfDelay: Infinity })
   let chain = Promise.resolve()
   lines.on('line', (line) => {
@@ -199,7 +232,7 @@ export function serve(input = process.stdin, output = process.stdout, env = proc
       return
     }
     chain = chain.then(async () => {
-      const answer = await handleMessage(message, call)
+      const answer = await handleMessage(message, call, session)
       if (answer !== null) {
         output.write(`${JSON.stringify(answer)}\n`)
       }
@@ -213,16 +246,11 @@ if (isMain) {
   if (process.argv.includes('--help')) {
     process.stdout.write(
       `orca-db-mcp: MCP server (stdio) for the Orca DB Connector plugin.\n` +
-        `Finds the gateway through ORCA_DB_GATEWAY_URL and ORCA_DB_GATEWAY_TOKEN (set by Orca on agents it launches)\n` +
+        `Finds the gateway through ORCA_DB_GATEWAY_URL and ORCA_DB_GATEWAY_TOKEN when set\n` +
         `or through ${defaultDiscoveryFile()} (written while the plugin's worker runs).\n` +
         `Tools: ${TOOLS.map((tool) => tool.name).join(', ')}\n`
     )
     process.exit(0)
   }
-  try {
-    await serve()
-  } catch (error) {
-    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`)
-    process.exit(1)
-  }
+  await serve()
 }

@@ -12,6 +12,7 @@ const gateway: GatewayStatus = {
   agentAccess: 'read-only',
   mcpServerPath: '/plugins/db/mcp/orca-db-mcp.mjs',
   discoveryPath: '/home/me/.orca-db-connector/gateway.json',
+  launcherPath: '/home/me/.orca-db-connector/bin/orca-db-mcp',
   error: null
 }
 

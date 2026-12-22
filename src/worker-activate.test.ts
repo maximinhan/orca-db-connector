@@ -1,28 +1,26 @@
 // Runs activate(orca) against a hand-made `orca` object, so the wiring in src/worker.ts is checked
 // in plain Node too (src/worker.test.ts does the same through orca/testing under `orca plugin test`).
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync } from 'node:fs'
+import { execFile } from 'node:child_process'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { test } from 'node:test'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import type { ApprovalRequest, QueryLogEntry } from './protocol.ts'
 
 // The worker reads this when it loads, so set it before importing it: tests never touch ~/.
 const scratch = mkdtempSync(path.join(tmpdir(), 'orca-db-worker-'))
-process.env.ORCA_DB_DISCOVERY_FILE = path.join(scratch, 'gateway.json')
-const { default: activate, deactivate, MCP_SERVER_PATH, DISCOVERY_PATH } = await import('./worker.ts')
+process.env.ORCA_DB_STATE_DIR = scratch
+const { default: activate, deactivate, MCP_SERVER_PATH, DISCOVERY_PATH, LAUNCHER_PATH } = await import('./worker.ts')
 process.on('exit', () => rmSync(scratch, { recursive: true, force: true }))
 
 type Handler = (input: unknown, context: { panel: unknown; signal: AbortSignal }) => unknown
-type HookHandler = (event: unknown, next: (event?: unknown) => unknown) => unknown
 
 function fakeOrca(settings: Record<string, unknown> = {}) {
   const storage = new Map<string, unknown>()
   const secrets = new Map<string, string>()
   const handlers = new Map<string, Handler>()
-  const hooks = new Map<string, HookHandler>()
   const posts: { event: string; payload: unknown }[] = []
   const hostCalls: { method: string; params: unknown }[] = []
   const logs: string[] = []
@@ -31,13 +29,13 @@ function fakeOrca(settings: Record<string, unknown> = {}) {
     api: { major: 1, minor: 4 },
     commands: { register: () => disposable },
     events: { on: () => disposable },
-    hooks: { on: (event: string, handler: HookHandler) => (hooks.set(event, handler), disposable) },
+    hooks: { on: () => disposable },
     host: {
       call: async (method: string, params: unknown) => {
         hostCalls.push({ method, params })
         return { delivered: true }
       },
-      has: () => false
+      has: (method: string) => method === 'statusBar.update'
     },
     panels: {
       handle: (name: string, handler: Handler) => (handlers.set(name, handler), disposable),
@@ -68,7 +66,7 @@ function fakeOrca(settings: Record<string, unknown> = {}) {
     assert.ok(handler, `no handler for ${name}`)
     return Promise.resolve(handler(input, { panel: null, signal: new AbortController().signal }) as T)
   }
-  return { orca: orca as unknown as OrcaWorkerApi, request, hooks, posts, hostCalls, logs, secrets, storage }
+  return { orca: orca as unknown as OrcaWorkerApi, request, posts, hostCalls, logs, secrets, storage }
 }
 
 const memory = {
@@ -85,8 +83,12 @@ const memory = {
   dangerous: false, credentials: { source: 'password' }
 }
 
-test('activate wires panel requests, the gateway and the launch hook', async () => {
-  const { orca, request, hooks, posts, hostCalls, logs, secrets, storage } = fakeOrca({ agentAccess: 'read-only', maxRows: 2 })
+function gatewayFromDiscovery(): { url: string; token: string; mcpServerPath: string } {
+  return JSON.parse(readFileSync(DISCOVERY_PATH, 'utf8'))
+}
+
+test('activate wires panel requests, the gateway, the launcher and the status bar', async () => {
+  const { orca, request, posts, hostCalls, logs, secrets, storage } = fakeOrca({ agentAccess: 'read-only', maxRows: 2 })
   await activate(orca)
   try {
     const status = await request<{ running: boolean; url: string; mcpServerPath: string }>('gateway.status')
@@ -125,36 +127,35 @@ test('activate wires panel requests, the gateway and the launch hook', async () 
     assert.ok(posts.some((post) => post.event === 'log.changed'))
     assert.ok(Array.isArray(storage.get('queryLog')) || true) // persisted asynchronously; flushed on deactivate
 
-    // The hook decorates Claude Code launches and leaves the command of other agents alone.
-    const hook = hooks.get('agent.launch.before')
-    assert.ok(hook)
-    const next = (event?: unknown) => ({ continued: event })
-    const claude = hook({ agent: 'claude', command: 'claude', env: {} }, next) as { continued: { command: string; env: Record<string, string> } }
-    assert.match(claude.continued.command, /^claude --mcp-config \S+mcp-\d+\.json$/)
-    assert.equal(claude.continued.env.ORCA_DB_GATEWAY_URL, status.url)
-    assert.equal(claude.continued.env.ORCA_DB_AGENT, 'claude')
-    const configPath = claude.continued.command.replace(/^claude --mcp-config /, '').replace(/^"|"$/g, '')
-    const config = JSON.parse(readFileSync(configPath, 'utf8')) as { mcpServers: { 'orca-db': { args: string[] } } }
-    assert.deepEqual(config.mcpServers['orca-db'].args, [MCP_SERVER_PATH])
-
-    const codex = hook({ agent: 'codex', command: 'codex', env: { A: '1' } }, next) as { continued: { command: string; env: Record<string, string> } }
-    assert.equal(codex.continued.command, 'codex')
-    assert.equal(codex.continued.env.ORCA_DB_MCP_SERVER, MCP_SERVER_PATH)
-
-    // The discovery file lets sessions without the env (and the MCP server after a 401) find the gateway.
-    assert.equal(DISCOVERY_PATH, process.env.ORCA_DB_DISCOVERY_FILE)
-    const discovery = JSON.parse(readFileSync(DISCOVERY_PATH, 'utf8')) as { url: string; token: string; mcpServerPath: string }
+    // The discovery file tells the MCP server where the gateway is.
+    assert.equal(DISCOVERY_PATH, path.join(scratch, 'gateway.json'))
+    const discovery = gatewayFromDiscovery()
     assert.equal(discovery.url, status.url)
-    assert.equal(discovery.token, claude.continued.env.ORCA_DB_GATEWAY_TOKEN)
     assert.equal(discovery.mcpServerPath, MCP_SERVER_PATH)
+
+    // The launcher the manifest's mcpServers entry runs starts this install's MCP server.
+    assert.equal(LAUNCHER_PATH, path.join(scratch, 'bin', 'orca-db-mcp'))
+    assert.ok(readFileSync(LAUNCHER_PATH, 'utf8').includes(MCP_SERVER_PATH))
+    // Async: the gateway answering the server lives in this process, so it must not block.
+    const answer = await new Promise<string>((resolve, reject) => {
+      const child = execFile('sh', ['-c', `exec "${LAUNCHER_PATH}"`], { env: { PATH: process.env.PATH, ORCA_DB_STATE_DIR: scratch }, timeout: 20_000 }, (error, stdout) =>
+        error ? reject(error) : resolve(stdout)
+      )
+      child.stdin?.end(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_connections', arguments: {} } })}\n`)
+    })
+    assert.equal(JSON.parse(answer).result.structuredContent.connections[0].id, 'mem')
+
+    // The status bar item starts neutral.
+    const bar = hostCalls.filter((call) => call.method === 'statusBar.update').at(-1)?.params as { id: string; text: string; tone: string }
+    assert.deepEqual([bar.id, bar.text, bar.tone], ['approvals', 'DB', 'neutral'])
 
     // Registering in Claude Code without the CLI on PATH explains itself and prints the command.
     const setup = await request<{ ok: boolean; message: string; command: string }>('claude.setup')
     assert.equal(typeof setup.ok, 'boolean')
     assert.match(setup.command, /^claude mcp add --scope user/)
 
-    // The gateway answers with the same token the hook hands out.
-    const health = await fetch(`${status.url}/health`, { headers: { authorization: `Bearer ${claude.continued.env.ORCA_DB_GATEWAY_TOKEN}` } })
+    // The gateway answers with the token in the discovery file.
+    const health = await fetch(`${status.url}/health`, { headers: { authorization: `Bearer ${discovery.token}` } })
     assert.equal(health.status, 200)
     assert.ok(logs.some((line) => line.includes('ready')))
   } finally {
@@ -162,16 +163,15 @@ test('activate wires panel requests, the gateway and the launch hook', async () 
   }
   assert.equal((storage.get('queryLog') as unknown[]).length, 3)
   assert.equal(existsSync(DISCOVERY_PATH), false, 'deactivate removes the discovery file')
+  assert.equal(existsSync(LAUNCHER_PATH), true, 'the launcher stays for the next start')
 })
 
-test('an agent write waits for the panel, notifies, and the decision reaches the agent', async () => {
-  const { orca, request, hooks, posts, hostCalls } = fakeOrca({ agentAccess: 'read-write', approvalTimeoutMs: 10_000 })
+test('an agent write waits for the panel, notifies, shows in the status bar, and the decision reaches the agent', async () => {
+  const { orca, request, posts, hostCalls } = fakeOrca({ agentAccess: 'read-write', approvalTimeoutMs: 10_000 })
   await activate(orca)
   try {
     await request('connections.save', { connection: { ...memory, dangerous: true, credentials: { source: 'password' }, environment: 'prod' } })
-    const hook = hooks.get('agent.launch.before')!
-    const launch = hook({ agent: 'claude', command: 'claude', env: {} }, (event?: unknown) => ({ continued: event })) as { continued: { env: Record<string, string> } }
-    const { ORCA_DB_GATEWAY_URL: url, ORCA_DB_GATEWAY_TOKEN: token } = launch.continued.env
+    const { url, token } = gatewayFromDiscovery()
 
     const pending = fetch(`${url}/connections/mem/query`, {
       method: 'POST',
@@ -187,6 +187,8 @@ test('an agent write waits for the panel, notifies, and the decision reaches the
     assert.ok(posts.some((post) => post.event === 'approvals.changed'))
     const notification = hostCalls.find((call) => call.method === 'notifications.show')
     assert.match((notification?.params as { title: string }).title, /claude wants to write to Memory \(prod\)/)
+    const bar = hostCalls.filter((call) => call.method === 'statusBar.update').at(-1)?.params as { text: string; tone: string }
+    assert.deepEqual([bar.text, bar.tone], ['DB: 1 waiting', 'danger'])
 
     // Korean notifications once the panel reported a Korean UI.
     await request('ui.hello', { locale: 'ko' })
@@ -216,15 +218,16 @@ test('an agent write waits for the panel, notifies, and the decision reaches the
   }
 })
 
-test('with agent access off the hook passes launches through unchanged', async () => {
-  const { orca, hooks } = fakeOrca({ agentAccess: 'off' })
-  await activate(orca)
+test('a failing host call in the background does not end the worker', async () => {
+  const { orca, logs } = fakeOrca({})
+  const failing = {
+    ...orca,
+    host: { ...orca.host, call: async () => Promise.reject(Object.assign(new Error('Orca went away'), { code: 'unavailable' })) }
+  } as OrcaWorkerApi
+  await activate(failing)
   try {
-    const hook = hooks.get('agent.launch.before')
-    assert.ok(hook)
-    let passed: unknown = 'not called'
-    hook({ agent: 'claude', command: 'claude', env: {} }, (event?: unknown) => (passed = event))
-    assert.equal(passed, undefined)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.ok(logs.some((line) => line.startsWith('status bar failed: Orca went away')))
   } finally {
     await deactivate()
   }

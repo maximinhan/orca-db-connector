@@ -94,27 +94,15 @@ test('tests, lists the schema of, queries and logs an in-memory SQLite connectio
   await worker.deactivate()
 })
 
-test('starts the agent gateway and decorates agent launches', async () => {
-  const worker = await mountWorker(main)
+test('starts the agent gateway and shows the status bar item', async () => {
+  const host = mockHost({})
+  const worker = await mountWorker(main, { host })
 
   const status = await worker.request('gateway.status')
   assert.equal(status.running, true)
   assert.match(status.url ?? '', /^http:\/\/127\.0\.0\.1:\d+$/)
   assert.equal(status.agentAccess, 'read-only')
-
-  const decided = await worker.hooks.fire('agent.launch.before', {
-    agent: 'claude',
-    workspaceId: null,
-    workspaceKind: null,
-    command: 'claude',
-    env: {}
-  })
-  assert.equal(decided.decision, 'continue')
-  const launch = decided.payload as { command: string; env: Record<string, string> }
-  assert.match(launch.command, /^claude --mcp-config /)
-  assert.equal(launch.env.ORCA_DB_GATEWAY_URL, status.url)
-  assert.equal(launch.env.ORCA_DB_AGENT, 'claude')
-  assert.ok(launch.env.ORCA_DB_GATEWAY_TOKEN)
+  assert.ok(host.callsOf('statusBar.update').length >= 1)
 
   await worker.deactivate()
 })

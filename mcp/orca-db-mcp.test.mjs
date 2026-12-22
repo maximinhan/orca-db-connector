@@ -13,12 +13,13 @@ import { DbService, DEFAULT_SETTINGS } from '../src/db/service.ts'
 import { sqliteDriver } from '../src/drivers/sqlite.ts'
 import { QueryLog } from '../src/log/query-log.ts'
 import { startGateway } from '../src/gateway/server.ts'
-import { createGatewayClient, handleMessage, TOOLS } from './orca-db-mcp.mjs'
+import { agentFromClientInfo, createGatewayClient, handleMessage, TOOLS } from './orca-db-mcp.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const dir = mkdtempSync(path.join(tmpdir(), 'orca-db-mcp-'))
 const connection = { id: 'local', name: 'Local', driver: 'sqlite', host: '', port: 0, database: path.join(dir, 'a.db'), user: '', environment: 'test', agent: true, agentWrites: 'ask', dangerous: false, credentials: { source: 'password' } }
 let gateway
+const queryLog = new QueryLog()
 
 before(async () => {
   const client = await sqliteDriver.connect(connection, null, { readOnly: false, connectTimeoutMs: 1000, queryTimeoutMs: 1000 })
@@ -31,7 +32,7 @@ before(async () => {
       password: async () => null,
       settings: async () => DEFAULT_SETTINGS,
       approvals: new ApprovalQueue({ timeoutMs: 1000 }),
-      log: new QueryLog(),
+      log: queryLog,
       secrets: new SecretsManager({ cli: null })
     }),
     listConnections: async () => [connection],
@@ -47,7 +48,7 @@ after(async () => {
 
 function startServer() {
   const child = spawn(process.execPath, [path.join(here, 'orca-db-mcp.mjs')], {
-    env: { ...process.env, ORCA_DB_GATEWAY_URL: gateway.url, ORCA_DB_GATEWAY_TOKEN: gateway.token, ORCA_DB_AGENT: 'claude' },
+    env: { ...process.env, ORCA_DB_GATEWAY_URL: gateway.url, ORCA_DB_GATEWAY_TOKEN: gateway.token },
     stdio: ['pipe', 'pipe', 'inherit']
   })
   const lines = createInterface({ input: child.stdout })
@@ -78,7 +79,7 @@ function startServer() {
 
 test('initialize, list tools, call tools over stdio', async () => {
   const server = startServer()
-  const init = await server.request('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'test', version: '0' } })
+  const init = await server.request('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'claude-code', version: '2.1.0' } })
   assert.equal(init.result.protocolVersion, '2025-03-26')
   assert.equal(init.result.serverInfo.name, 'orca-db-connector')
   server.notify('notifications/initialized')
@@ -95,6 +96,7 @@ test('initialize, list tools, call tools over stdio', async () => {
 
   const query = await server.request('tools/call', { name: 'run_query', arguments: { connection: 'local', sql: 'SELECT * FROM t ORDER BY n', max_rows: 1 } })
   assert.deepEqual(query.result.structuredContent.rows, [{ n: 1, s: 'a' }])
+  assert.equal(queryLog.list()[0]?.agent, 'claude', 'the log names the agent from clientInfo')
   assert.equal(query.result.structuredContent.truncated, true)
   assert.match(query.result.content[0].text, /"n": 1/)
 
@@ -107,6 +109,16 @@ test('initialize, list tools, call tools over stdio', async () => {
   assert.equal((await server.request('ping')).result !== undefined, true)
   const exit = await server.close()
   assert.equal(exit, 0)
+})
+
+test('names the agent from the MCP client', async () => {
+  assert.equal(agentFromClientInfo({ name: 'claude-code' }), 'claude')
+  assert.equal(agentFromClientInfo({ name: 'codex-mcp-client' }), 'codex')
+  assert.equal(agentFromClientInfo({ name: 'My Client!' }), 'my-client-')
+  assert.equal(agentFromClientInfo(undefined), null)
+  const session = {}
+  await handleMessage({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { clientInfo: { name: 'gemini-cli' } } }, async () => ({}), session)
+  assert.equal(session.agent, 'gemini')
 })
 
 test('handleMessage validates requests and tool arguments', async () => {
@@ -133,17 +145,24 @@ test('finds the gateway through the discovery file and follows a new token after
   const wrong = createGatewayClient({}, fetch, { discoveryFile: file })
   await assert.rejects(wrong('GET', '/health'), /unauthorized/)
 
-  assert.throws(() => createGatewayClient({}, fetch, { discoveryFile: path.join(dir, 'nope.json') }), /No gateway/)
+  await assert.rejects(createGatewayClient({}, fetch, { discoveryFile: path.join(dir, 'nope.json') })('GET', '/health'), /gateway is not running/)
 })
 
-test('fails fast without the gateway env or discovery file', async () => {
+test('starts without a gateway and explains it on each call', async () => {
+  const missing = path.join(dir, 'missing.json')
+  const call = createGatewayClient({}, fetch, { discoveryFile: missing })
+  await assert.rejects(call('GET', '/connections'), /gateway is not running/)
+
   const child = spawn(process.execPath, [path.join(here, 'orca-db-mcp.mjs')], {
-    env: { PATH: process.env.PATH, ORCA_DB_DISCOVERY_FILE: path.join(dir, 'missing.json') },
+    env: { PATH: process.env.PATH, ORCA_DB_DISCOVERY_FILE: missing },
     stdio: ['pipe', 'pipe', 'pipe']
   })
-  let stderr = ''
-  child.stderr.on('data', (chunk) => (stderr += chunk))
-  const code = await new Promise((resolve) => child.once('exit', resolve))
-  assert.equal(code, 1)
-  assert.match(stderr, /No gateway/)
+  const lines = createInterface({ input: child.stdout })
+  const answer = new Promise((resolve) => lines.once('line', (line) => resolve(JSON.parse(line))))
+  child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_connections', arguments: {} } })}\n`)
+  const result = (await answer).result
+  assert.equal(result.isError, true)
+  assert.match(result.content[0].text, /gateway is not running/)
+  child.stdin.end()
+  assert.equal(await new Promise((resolve) => child.once('exit', resolve)), 0)
 })

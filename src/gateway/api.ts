@@ -24,7 +24,7 @@ export type GatewayDeps = {
   version: string
 }
 
-/** Header the MCP server sets from ORCA_DB_AGENT so the log says which agent asked. */
+/** Header the MCP server sets from the agent's MCP clientInfo so the log says which agent asked. */
 export const AGENT_HEADER = 'x-orca-agent'
 
 const STATUS_BY_CODE: Record<string, number> = {
