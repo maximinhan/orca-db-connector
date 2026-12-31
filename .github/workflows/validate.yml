@@ -11,8 +11,9 @@ permissions:
 
 env:
   # Orca commit whose validator checks this plugin. Bump it deliberately (it is the same recipe
-  # stablyai/orca-plugins uses in .github/workflows/validate-catalog.yml).
-  ORCA_REF: 554a16f32864f9e523520b927ac3b249767f3d0c
+  # stablyai/orca-plugins uses in .github/workflows/validate-catalog.yml), and whenever the manifest
+  # uses a newer field: an older validator refuses fields it does not know. This is v1.4.328.
+  ORCA_REF: 4f816346f01766765b7f5898dac160e3fed0160a
 
 jobs:
   tests:
