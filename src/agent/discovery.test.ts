@@ -28,6 +28,12 @@ test('the launcher quotes paths and runs the server with the given Node', () => 
     assert.deepEqual(JSON.parse(out), { args: ['--flag'], electron: '1' })
     assert.equal(writeLauncher(path.join(dir, 'win'), process.execPath, server, 'win32'), false)
     assert.match(readFileSync(file, 'utf8'), /^#!\/bin\/sh/)
+
+    // The program is gone (Orca moved): a node on PATH takes over; without one it says what to do.
+    writeLauncher(file, path.join(dir, 'gone'), server)
+    const env = { PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin` }
+    assert.deepEqual(JSON.parse(execFileSync(file, ['x'], { encoding: 'utf8', env })).args, ['x'])
+    assert.throws(() => execFileSync('/bin/sh', [file], { env: { PATH: dir }, stdio: 'pipe' }), /Install Node\.js/)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "db-connector",
   "name": "DB Connector",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Save PostgreSQL, MySQL and SQLite connections (passwords in Orca's secrets or from AWS Secrets Manager), browse schemas and run queries from a sidebar panel, and give the agents Orca launches orca-db MCP tools for them. Agent writes wait for your approval unless a connection allows them; every query is logged with its rows.",
   "author": {
     "name": "maximinhan",

@@ -28,7 +28,9 @@ Orca ──gives every agent it launches──▶ MCP server "orca-db" (contribu
    Settings → MCP servers under **From plugins** and passes it to the agents it launches, on the
    agents and workspaces you pick there. A manifest cannot name the plugin's install folder, so
    the entry runs the fixed launcher path, which the worker points at this install's MCP server
-   and the Node that runs it (Orca's own binary).
+   and a program that runs it: the Orca app as Node, or an installed Node.js. The worker tries the
+   candidates and uses one that really starts the server, because the program newer Orca runs
+   workers in cannot run scripts.
 3. The MCP server (`mcp/orca-db-mcp.mjs`) is plain Node with no dependencies. It finds the
    gateway through the discovery file at each call, follows a new port or token after a worker
    restart, and names the agent from the MCP `initialize` handshake (`claude-code` → `claude`)
@@ -120,10 +122,14 @@ terminal, and on Windows, where Orca cannot run the `sh` launcher, the panel's *
 Claude Code** button runs
 
 ```sh
-claude mcp add --scope user --transport stdio orca-db --env ELECTRON_RUN_AS_NODE=1 -- <orca binary> <mcp server>
+claude mcp add --scope user --transport stdio orca-db -- ~/.orca-db-connector/bin/orca-db-mcp
 ```
 
-which puts the server in Claude Code's own user settings. The same command is printed for running
+which puts the server in Claude Code's own user settings. The launcher's path never changes, so
+the registration follows plugin updates; one made by an older version, which named that version's
+folder, is replaced when you press the button. A server of the same name that is not this
+plugin's is left alone. On Windows the button registers the program and the script directly, so
+press it again after an update. The same command is printed for running
 by hand when the `claude` CLI is not on the worker's PATH. An open session picks it up after
 `/exit` and `claude --continue`.
 
@@ -133,15 +139,15 @@ A waiting write counts against an agent's MCP tool timeout; in Claude Code raise
 ## Other agents
 
 Agents started outside Orca can register the same server once. It finds the gateway through the
-discovery file, so the registration holds no token. Use the MCP server path the panel shows
-under **Agent access**.
+discovery file, so the registration holds no token. On Windows use `node "<mcp server path>"`
+with the path the panel shows under **Agent access**.
 
 ```sh
 # Codex CLI
-codex mcp add orca-db -- node "<mcp server path>"
+codex mcp add orca-db -- ~/.orca-db-connector/bin/orca-db-mcp
 
 # Gemini CLI
-gemini mcp add orca-db node "<mcp server path>"
+gemini mcp add orca-db ~/.orca-db-connector/bin/orca-db-mcp
 
 # Any MCP client that takes a JSON definition
 { "mcpServers": { "orca-db": { "command": "node", "args": ["<mcp server path>"] } } }

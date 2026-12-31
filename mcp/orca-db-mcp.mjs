@@ -9,7 +9,7 @@ import path from 'node:path'
 import { createInterface } from 'node:readline'
 import { pathToFileURL } from 'node:url'
 
-export const SERVER_INFO = { name: 'orca-db-connector', version: '0.7.0' }
+export const SERVER_INFO = { name: 'orca-db-connector', version: '0.7.1' }
 const PROTOCOL_VERSION = '2025-06-18'
 
 export const TOOLS = [
@@ -243,6 +243,12 @@ export function serve(input = process.stdin, output = process.stdout, env = proc
 
 const isMain = process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href
 if (isMain) {
+  // The plugin's worker asks this of each program that might run the server (src/agent/runtime.ts).
+  if (process.argv.includes('--check')) {
+    const usable = typeof fetch === 'function'
+    process.stdout.write(usable ? 'orca-db-mcp ok\n' : 'this Node has no fetch\n')
+    process.exit(usable ? 0 : 1)
+  }
   if (process.argv.includes('--help')) {
     process.stdout.write(
       `orca-db-mcp: MCP server (stdio) for the Orca DB Connector plugin.\n` +

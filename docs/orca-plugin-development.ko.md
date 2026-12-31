@@ -102,6 +102,10 @@ DB 커넥터는 `trusted-worker` 입니다. capability 는 실제로 쓰는 것�
   `DBUS_SESSION_BUS_ADDRESS`, `SSH_AUTH_SOCK`, `ORCA_USER_DATA_PATH`, TLS 신뢰 설정만 남고 토큰과 셸 rc 변수는
   빠집니다. 이 플러그인에서는 `AWS_ACCESS_KEY_ID`, `AWS_PROFILE`, `AWS_REGION` 이 없다는 뜻입니다. AWS 자격
   증명은 `~/.aws` 파일이나 AWS CLI 에서 오고, 프로필과 리전은 연결에 입력합니다.
+- **`process.execPath` 는 Node 가 아닙니다.** 최신 Orca(1.4.328 에서 확인)는 미리 컴파일한 자체 Bun 바이너리에서
+  워커를 돌리며, 이 바이너리에 스크립트를 넘기면 `Unknown command` 가 납니다. 스크립트를 실행하려면
+  `ORCA_APP_RESOURCES_PATH` 옆의 앱 바이너리를 `ELECTRON_RUN_AS_NODE=1` 로 쓰거나 설치된 `node` 를 쓰고, 실제로
+  동작하는지 확인하세요(`src/agent/runtime.ts`).
 - **워커는 항상 데스크톱에서 돕니다.** 에이전트가 SSH 호스트, WSL, 페어링된 컴퓨터에서 돌아도 마찬가지입니다.
   그런 에이전트는 데스크톱 경로를 실행하거나 워커의 루프백 소켓에 닿을 수 없으므로, 그런 값을 넣는 훅은 먼저
   `workspace.list` 로 확인해야 합니다(`hostId` 가 `local` 또는 null, 경로가 `\\wsl…` 아래가 아님).
@@ -212,7 +216,7 @@ Orca 검증기를 대체하지 않습니다. CI(`.github/workflows/validate.yml`
 ### 7-1. 커뮤니티 디렉터리 (orca.dev/plugins) — 기본 경로
 
 1. `orca plugin validate .` 통과, 저장소 소유자(`maximinhan`)의 공개 GitHub 저장소에 커밋·푸시.
-2. `orca-plugin.json` 의 `version` 을 올려 커밋한 뒤 그 커밋에 태그: `git tag -a v0.7.0 -m v0.7.0 && git push origin v0.7.0`
+2. `orca-plugin.json` 의 `version` 을 올려 커밋한 뒤 그 커밋에 태그: `git tag -a v0.7.1 -m v0.7.1 && git push origin v0.7.1`
    (`vX.Y.Z` 형식).
 3. 저장소에 `orca-plugin` 토픽 추가: `gh repo edit maximinhan/orca-db-connector --add-topic orca-plugin`.
 4. https://orca.dev/plugins/maximinhan/orca-db-connector 에서 등재 상태 확인.

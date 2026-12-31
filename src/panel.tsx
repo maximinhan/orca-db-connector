@@ -462,12 +462,14 @@ function GatewaySection() {
     )
   }
   const message = read(setupNote)
-  const manual = `claude mcp add --scope user --transport stdio orca-db -- node "${status.mcpServerPath}"`
+  // The launcher's path survives plugin updates; the script's own path does not.
+  const target = status.launcherPath ? `"${status.launcherPath}"` : `node "${status.mcpServerPath}"`
+  const manual = `claude mcp add --scope user --transport stdio orca-db -- ${target}`
   const others = [
     `# Codex CLI`,
-    `codex mcp add orca-db -- node "${status.mcpServerPath}"`,
+    `codex mcp add orca-db -- ${target}`,
     `# Gemini CLI`,
-    `gemini mcp add orca-db node "${status.mcpServerPath}"`
+    `gemini mcp add orca-db ${target}`
   ].join('\n')
   return (
     <Collapsible title={t.agentAccess} description={t.gatewayDescription(status.url ?? '', accessLabel(status.agentAccess))}>

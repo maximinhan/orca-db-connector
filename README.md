@@ -104,7 +104,7 @@ to re-run.
 
 1. `orca plugin validate .` passes; commit and push.
 2. Bump `version` in `orca-plugin.json`, commit, tag and push the tag:
-   `git tag -a v0.7.0 -m v0.7.0 && git push origin v0.7.0`
+   `git tag -a v0.7.1 -m v0.7.1 && git push origin v0.7.1`
 3. Add the topic: `gh repo edit maximinhan/orca-db-connector --add-topic orca-plugin`
 4. Check https://orca.dev/plugins/maximinhan/orca-db-connector
 

@@ -26,7 +26,9 @@ Orca ──실행하는 모든 에이전트에──▶ MCP 서버 "orca-db" (co
 2. 매니페스트는 `contributes.mcpServers` 에 MCP 서버 `orca-db` 하나를 선언합니다. Orca 는 이를 Settings →
    MCP servers 의 **From plugins** 에 넣고, 거기서 고른 에이전트와 워크스페이스에 맞춰 실행하는 에이전트에
    전달합니다. 매니페스트는 플러그인 설치 폴더를 가리킬 수 없으므로 고정된 실행기 경로를 실행하고, 워커가 그
-   경로를 이 설치본의 MCP 서버와 그것을 돌릴 Node(Orca 자체 바이너리)로 연결합니다.
+   경로를 이 설치본의 MCP 서버와 그것을 돌릴 프로그램(Node 로 실행한 Orca 앱, 또는 설치된 Node.js)으로
+   연결합니다. 최신 Orca 가 워커를 띄우는 프로그램은 스크립트를 실행하지 못하므로, 워커가 후보를 직접 돌려 보고
+   실제로 서버가 뜨는 것을 씁니다.
 3. MCP 서버(`mcp/orca-db-mcp.mjs`)는 의존성 없는 순수 Node 입니다. 호출할 때마다 디스커버리 파일로
    게이트웨이를 찾고, 워커 재시작으로 포트나 토큰이 바뀌어도 따라가며, MCP `initialize` 의 클라이언트 이름으로
    에이전트를 식별해(`claude-code` → `claude`) 로그에 누가 요청했는지 남깁니다.
@@ -107,10 +109,12 @@ MCP 서버의 `instructions` 가 이 순서로 호출하고, 쓰기 전에 무�
 `sh` 실행기를 돌릴 수 없는 Windows 에서는 패널의 **Claude Code에 등록** 버튼이
 
 ```sh
-claude mcp add --scope user --transport stdio orca-db --env ELECTRON_RUN_AS_NODE=1 -- <orca 바이너리> <mcp 서버>
+claude mcp add --scope user --transport stdio orca-db -- ~/.orca-db-connector/bin/orca-db-mcp
 ```
 
-를 실행해 서버를 Claude Code 사용자 설정에 넣습니다. 워커의 PATH 에서 `claude` CLI 를 찾지 못하면 같은 명령을
+를 실행해 서버를 Claude Code 사용자 설정에 넣습니다. 실행기 경로는 바뀌지 않으므로 등록이 플러그인 업데이트를
+따라갑니다. 특정 버전 폴더를 가리키던 옛 등록은 버튼을 누르면 교체되고, 이 플러그인 것이 아닌 같은 이름의
+서버는 건드리지 않습니다. Windows 에서는 프로그램과 스크립트를 직접 등록하므로 업데이트 후 다시 눌러야 합니다. 워커의 PATH 에서 `claude` CLI 를 찾지 못하면 같은 명령을
 직접 실행하라고 보여 줍니다. 열려 있는 세션은 `/exit` 후 `claude --continue` 로 반영됩니다.
 
 대기 중인 쓰기는 에이전트의 MCP 도구 타임아웃에 걸리므로, 승인이 오래 걸린다면 Claude Code 에서
@@ -119,14 +123,15 @@ claude mcp add --scope user --transport stdio orca-db --env ELECTRON_RUN_AS_NODE
 ## 다른 에이전트
 
 Orca 밖에서 실행한 에이전트는 같은 서버를 한 번 등록하면 됩니다. 서버는 디스커버리 파일로 게이트웨이를
-찾으므로 등록에 토큰이 들어가지 않습니다. MCP 서버 경로는 패널의 **에이전트 접근** 섹션에 표시됩니다.
+찾으므로 등록에 토큰이 들어가지 않습니다. Windows 에서는 패널의 **에이전트 접근** 섹션에 표시된 경로로
+`node "<mcp 서버 경로>"` 를 쓰세요.
 
 ```sh
 # Codex CLI
-codex mcp add orca-db -- node "<mcp 서버 경로>"
+codex mcp add orca-db -- ~/.orca-db-connector/bin/orca-db-mcp
 
 # Gemini CLI
-gemini mcp add orca-db node "<mcp 서버 경로>"
+gemini mcp add orca-db ~/.orca-db-connector/bin/orca-db-mcp
 
 # JSON 정의를 받는 모든 MCP 클라이언트
 { "mcpServers": { "orca-db": { "command": "node", "args": ["<mcp 서버 경로>"] } } }

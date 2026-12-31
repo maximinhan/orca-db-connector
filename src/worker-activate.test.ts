@@ -12,6 +12,9 @@ import type { ApprovalRequest, QueryLogEntry } from './protocol.ts'
 // The worker reads this when it loads, so set it before importing it: tests never touch ~/.
 const scratch = mkdtempSync(path.join(tmpdir(), 'orca-db-worker-'))
 process.env.ORCA_DB_STATE_DIR = scratch
+// `claude.setup` below runs a real claude CLI when one is installed: give it an empty home.
+process.env.HOME = scratch
+delete process.env.CLAUDE_CONFIG_DIR
 const { default: activate, deactivate, MCP_SERVER_PATH, DISCOVERY_PATH, LAUNCHER_PATH } = await import('./worker.ts')
 process.on('exit', () => rmSync(scratch, { recursive: true, force: true }))
 
@@ -153,6 +156,7 @@ test('activate wires panel requests, the gateway, the launcher and the status ba
     const setup = await request<{ ok: boolean; message: string; command: string }>('claude.setup')
     assert.equal(typeof setup.ok, 'boolean')
     assert.match(setup.command, /^claude mcp add --scope user/)
+    assert.ok(setup.command.endsWith(LAUNCHER_PATH), 'registers the launcher, not one version of the script')
 
     // The gateway answers with the token in the discovery file.
     const health = await fetch(`${status.url}/health`, { headers: { authorization: `Bearer ${discovery.token}` } })

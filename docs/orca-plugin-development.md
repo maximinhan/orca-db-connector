@@ -115,6 +115,10 @@ worker writes.
   `ORCA_USER_DATA_PATH` and TLS trust settings; tokens and shell-rc variables are withheld. For
   this plugin that means no `AWS_ACCESS_KEY_ID`, `AWS_PROFILE` or `AWS_REGION`: AWS credentials
   come from `~/.aws` files or the AWS CLI, and profile and region are set on the connection.
+- **`process.execPath` is not a Node.** Newer Orca (seen in 1.4.328) runs workers in its own
+  ahead-of-time compiled Bun binary, which answers `Unknown command` to a script. To start a
+  script, use the app binary beside `ORCA_APP_RESOURCES_PATH` with `ELECTRON_RUN_AS_NODE=1`, or a
+  `node` on the machine, and check that it works (`src/agent/runtime.ts`).
 - **The worker always runs on the desktop**, even when the agent runs on an SSH host, in WSL or on
   a paired machine. Such an agent cannot run desktop paths or reach a loopback socket the worker
   opens; a hook that adds them must check `workspace.list` (`hostId` `local` or null, path not
@@ -251,7 +255,7 @@ existence without Orca; it does not replace Orca's validator. CI
 1. `orca plugin validate .` passes; the plugin is committed and pushed to the public GitHub
    repository of the owner (`maximinhan`).
 2. Bump `version` in `orca-plugin.json`, commit, then tag that commit: `git tag -a v0.2.0 -m
-   v0.7.0 && git push origin v0.7.0` (`vX.Y.Z`).
+   v0.7.1 && git push origin v0.7.1` (`vX.Y.Z`).
 3. Add the `orca-plugin` topic: `gh repo edit maximinhan/orca-db-connector --add-topic orca-plugin`.
 4. Check the listing at https://orca.dev/plugins/maximinhan/orca-db-connector.
 

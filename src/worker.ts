@@ -5,18 +5,19 @@
 // everything that must last is in orca.storage / orca.secrets.
 import path from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { registerClaudeMcpServer } from './agent/claude-setup.ts'
+import { registerClaudeMcpServer, type McpServerCommand } from './agent/claude-setup.ts'
 import { defaultDiscoveryPath, launcherPath, removeDiscoveryFile, stateDir, writeDiscoveryFile, writeLauncher } from './agent/discovery.ts'
+import { findRuntime, runtimeCandidates } from './agent/runtime.ts'
 import { ApprovalQueue } from './approvals/queue.ts'
 import { SecretsManager } from './aws/secrets-manager.ts'
 import { ConnectionStore, validateConnection } from './connections.ts'
 import { DbService, DEFAULT_SETTINGS, type DbServiceSettings } from './db/service.ts'
-import { errorMessage } from './errors.ts'
+import { errorMessage, hostError } from './errors.ts'
 import { startGateway, type Gateway } from './gateway/server.ts'
 import { QueryLog } from './log/query-log.ts'
 import type { AgentAccess, ApprovalRequest, GatewayStatus } from './protocol.ts'
 
-const VERSION = '0.7.0'
+const VERSION = '0.7.1'
 const AGENT_ACCESS_VALUES: readonly AgentAccess[] = ['off', 'read-only', 'read-write']
 const DEFAULT_APPROVAL_TIMEOUT_MS = 5 * 60 * 1000
 
@@ -25,6 +26,7 @@ export const MCP_SERVER_PATH = path.resolve(import.meta.dirname, '..', 'mcp', 'o
 export const DISCOVERY_PATH = process.env.ORCA_DB_DISCOVERY_FILE || defaultDiscoveryPath(stateDir())
 export const LAUNCHER_PATH = launcherPath(stateDir())
 const STATUS_ITEM = 'approvals'
+const NO_RUNTIME = 'No program on this machine could run the orca-db MCP server. Install Node.js 18 or newer, then restart the plugin.'
 
 type Settings = DbServiceSettings & { approvalTimeoutMs: number }
 
@@ -195,9 +197,17 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   // Registers the MCP server in Claude Code's own settings, for Claude Code started outside Orca
   // (and on Windows, where the manifest's `sh` launcher cannot run).
-  orca.panels.handle('claude.setup', () =>
-    registerClaudeMcpServer({ mcpServerPath: MCP_SERVER_PATH, execPath: process.execPath })
-  )
+  orca.panels.handle('claude.setup', async () => {
+    // Waiting for the check first: registering a launcher that cannot start helps nobody.
+    const program = await runtime
+    if (program === null) {
+      throw hostError('unavailable', NO_RUNTIME)
+    }
+    const server: McpServerCommand = launcherWritten
+      ? { command: LAUNCHER_PATH, args: [] }
+      : { command: program, args: [MCP_SERVER_PATH], env: { ELECTRON_RUN_AS_NODE: '1' } }
+    return registerClaudeMcpServer({ server })
+  })
 
   // The agent gateway: loopback HTTP with a per-start token.
   try {
@@ -219,15 +229,24 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     orca.log(`agent gateway failed to start: ${gatewayError}`)
   }
 
-  // The launcher `contributes.mcpServers` runs: points at this install's MCP server and Node.
-  try {
-    launcherWritten = writeLauncher(LAUNCHER_PATH, process.execPath, MCP_SERVER_PATH)
-    if (launcherWritten) {
-      orca.log(`MCP launcher at ${LAUNCHER_PATH}`)
+  // The launcher `contributes.mcpServers` runs. Written at once with the likeliest program, since
+  // an agent may start any moment, then again if trying the candidates picks another one.
+  const likely = runtimeCandidates()[0] ?? null
+  const launch = (program: string | null): void => {
+    try {
+      launcherWritten = writeLauncher(LAUNCHER_PATH, program, MCP_SERVER_PATH)
+    } catch (error) {
+      orca.log(`could not write the MCP launcher: ${errorMessage(error)}`)
     }
-  } catch (error) {
-    orca.log(`could not write the MCP launcher: ${errorMessage(error)}`)
   }
+  launch(likely)
+  const runtime = findRuntime(MCP_SERVER_PATH).then((program) => {
+    if (program !== likely) {
+      launch(program)
+    }
+    orca.log(program === null ? NO_RUNTIME : `MCP server runs with ${program}${launcherWritten ? `, launcher at ${LAUNCHER_PATH}` : ''}`)
+    return program
+  })
   showWaiting([])
 
   orca.log(`DB Connector ${VERSION} ready`)

@@ -94,7 +94,7 @@ npm run build:vendor        # build/package.json 변경 후 vendor/ 재생성
 
 1. `orca plugin validate .` 통과, 커밋·푸시
 2. `orca-plugin.json` 의 `version` 을 올려 커밋한 뒤 태그:
-   `git tag -a v0.7.0 -m v0.7.0 && git push origin v0.7.0`
+   `git tag -a v0.7.1 -m v0.7.1 && git push origin v0.7.1`
 3. 토픽 추가: `gh repo edit maximinhan/orca-db-connector --add-topic orca-plugin`
 4. https://orca.dev/plugins/maximinhan/orca-db-connector 확인
 
